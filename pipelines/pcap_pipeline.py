@@ -4,6 +4,7 @@ from collections import Counter
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -38,6 +39,62 @@ def number(node, name, default=None):
         raise CaptureError(f'Invalid numeric dissector field: {name}') from exc
 
 
+def optional_number(node, name):
+    """Return an optional integer without conflating a missing field with zero."""
+    return number(node, name) if fields(node, name) else None
+
+
+def numbers(node, name):
+    """Return every occurrence of an integer-valued dissector field."""
+    result = []
+    for match in fields(node, name):
+        value = match.get('show', '')
+        try:
+            result.append(int(value, 16 if value.lower().startswith('0x') else 10))
+        except ValueError as exc:
+            raise CaptureError(f'Invalid numeric dissector field: {name}') from exc
+    return result
+
+
+def optional_boolean(node, name):
+    matches = fields(node, name)
+    if not matches:
+        return None
+    value = matches[0].get('show', '').lower()
+    if value in ('true', '1'):
+        return 1
+    if value in ('false', '0'):
+        return 0
+    raise CaptureError(f'Invalid Boolean dissector field: {name}')
+
+
+def optional_bytes(node, name):
+    """Return a normalized hexadecimal field without interpreting its bytes."""
+    matches = fields(node, name)
+    if not matches:
+        return None
+    value = matches[0].get('value')
+    if value is None:
+        value = matches[0].get('show', '').replace(':', '')
+    value = value.lower()
+    if len(value) % 2 or any(character not in '0123456789abcdef' for character in value):
+        raise CaptureError(f'Invalid byte-valued dissector field: {name}')
+    return value
+
+
+def timestamp(node):
+    matches = fields(node, 'frame.time_epoch')
+    if not matches:
+        return None
+    try:
+        value = float(matches[0].get('show', ''))
+    except ValueError as exc:
+        raise CaptureError('Invalid frame.time_epoch') from exc
+    if not math.isfinite(value) or value < 0:
+        raise CaptureError('Invalid frame.time_epoch')
+    return value
+
+
 def initial_frames(node):
     unavailable = ('quic.decryption_failed', 'quic.ft.unknown',
                    'quic.remaining_payload', '_ws.malformed')
@@ -53,18 +110,51 @@ def initial_frames(node):
         if kind == 0:
             result.append({'type': 'PADDING', 'length': number(frame, 'quic.padding_length')})
         elif kind == 6:
-            result.append({'type': 'CRYPTO', 'length': number(frame, 'quic.crypto.length')})
+            item = {'type': 'CRYPTO', 'length': number(frame, 'quic.crypto.length')}
+            offset = optional_number(frame, 'quic.crypto.offset')
+            if offset is not None:
+                item['offset'] = offset
+            result.append(item)
+        elif kind in (2, 3):
+            item = {'type': 'ACK'}
+            for field_name, output_name in (
+                    ('quic.ack.ack_range_count', 'ack_range_count'),
+                    ('quic.ack.ack_delay', 'ack_delay'),
+                    ('quic.ack.largest_acknowledged', 'largest_acknowledged'),
+                    ('quic.ack.first_ack_range', 'first_ack_range')):
+                value = optional_number(frame, field_name)
+                if value is not None:
+                    item[output_name] = value
+            for field_name, output_name in (
+                    ('quic.ack.gap', 'ack_range_gaps'),
+                    ('quic.ack.ack_range', 'ack_range_lengths')):
+                values = numbers(frame, field_name)
+                if values:
+                    item[output_name] = values
+            result.append(item)
         else:
-            result.append({'type': {1: 'PING', 2: 'ACK', 3: 'ACK'}.get(kind, f'0x{kind:x}')})
+            result.append({'type': {1: 'PING', 0x1c: 'CONNECTION_CLOSE',
+                                    0x1d: 'CONNECTION_CLOSE'}.get(kind, f'0x{kind:x}')})
     return result
 
 
-def quic_packet(node):
+def quic_packet(node, include_connection_id_values=False):
     length = number(node, 'quic.packet_length')
     if length <= 0:
         raise CaptureError('Invalid QUIC packet length')
+    fixed_bit = optional_boolean(node, 'quic.fixed_bit')
     if number(node, 'quic.header_form') == 0:
-        return {'type': '1-RTT', 'length': length}
+        result = {'type': '1-RTT', 'length': length}
+        if fixed_bit is not None:
+            result['fixed_bit'] = fixed_bit
+        spin = optional_boolean(node, 'quic.spin_bit')
+        if spin is not None:
+            result['spin_bit'] = spin
+        if include_connection_id_values:
+            dcid = optional_bytes(node, 'quic.dcid')
+            if dcid is not None:
+                result['_dcid'] = dcid
+        return result
     version = number(node, 'quic.version')
     if version == 0:
         kind = 'VN'
@@ -76,12 +166,61 @@ def quic_packet(node):
             checked_type(number(node, 'quic.long.packet_type_v2'))]
     else:
         raise CaptureError(f'Unsupported QUIC version: 0x{version:08x}')
-    result = {'type': kind, 'length': length}
+    result = {'type': kind, 'length': length, 'version': version}
+    if fixed_bit is not None:
+        result['fixed_bit'] = fixed_bit
+    if kind == 'VN':
+        supported_versions = numbers(node, 'quic.supported_version')
+        if supported_versions:
+            if any(not 0 <= value <= 0xffffffff for value in supported_versions):
+                raise CaptureError('Invalid Version Negotiation version')
+            result['supported_versions'] = supported_versions
+    encoded_length = optional_number(node, 'quic.length')
+    if encoded_length is not None:
+        if not 0 < encoded_length <= length:
+            raise CaptureError('Invalid encoded QUIC Length')
+        result['encoded_length'] = encoded_length
+    for field_name, output_name in (('quic.scil', 'scid_length'),
+                                    ('quic.dcil', 'dcid_length'),
+                                    ('quic.odcil', 'original_dcid_length')):
+        value = optional_number(node, field_name)
+        if value is not None:
+            if not 0 <= value <= 20:
+                raise CaptureError(f'Invalid {output_name}')
+            result[output_name] = value
+    if include_connection_id_values:
+        for field_name, output_name in (('quic.scid', '_scid'),
+                                        ('quic.dcid', '_dcid')):
+            value = optional_bytes(node, field_name)
+            if value is not None:
+                result[output_name] = value
+    packet_number_length = optional_number(node, 'quic.packet_number_length')
+    if packet_number_length is not None:
+        # Wireshark exposes the two-bit encoded value (0..3), not byte count.
+        if packet_number_length not in range(4):
+            raise CaptureError('Invalid packet-number length')
+        result['packet_number_length'] = packet_number_length + 1
+    packet_number = optional_number(node, 'quic.packet_number')
+    if packet_number is not None:
+        if packet_number < 0:
+            raise CaptureError('Invalid packet number')
+        result['packet_number'] = packet_number
+    if kind in ('Initial', 'Retry'):
+        token_length = optional_number(node, 'quic.token_length')
+        if token_length is not None:
+            result['token_length'] = token_length
+        if include_connection_id_values:
+            token_field = 'quic.retry_token' if kind == 'Retry' else 'quic.token'
+            token = optional_bytes(node, token_field)
+            if token is not None:
+                result['_token'] = token
     if kind == 'Initial':
-        scid = number(node, 'quic.scil')
-        if not 0 <= scid <= 20:
-            raise CaptureError('Invalid SCID length')
-        result.update(scid_length=scid, initial_frames=initial_frames(node))
+        result['initial_frames'] = initial_frames(node)
+    elif kind == 'Handshake':
+        # Handshake frames are normally unavailable to a passive observer. Keep
+        # them when TShark has TLS secrets so future corpora can derive CRYPTO
+        # coverage without changing the packet schema again.
+        result['handshake_frames'] = initial_frames(node)
     return result
 
 
@@ -118,7 +257,8 @@ def pdml_packets(stream):
 
 
 def records_from_pdml(stream, capture_id, group_id, domain=None, client_addresses=(),
-                      max_datagrams=512, skip_invalid=False, expected_flow=None):
+                      max_datagrams=512, skip_invalid=False, expected_flow=None,
+                      include_connection_id_values=False):
     if max_datagrams < 1:
         raise ValueError('max_datagrams must be positive')
     clients = {str(ipaddress.ip_address(a)) for a in client_addresses}
@@ -132,6 +272,7 @@ def records_from_pdml(stream, capture_id, group_id, domain=None, client_addresse
         cid = None
         frame_id = number(node, 'frame.number', -1)
         try:
+            captured_at = timestamp(node)
             src, dst = endpoints(node)
             if expected_flow is not None and (src, dst) not in (expected_flow, expected_flow[::-1]):
                 report['datagrams_outside_session_flow'] += 1
@@ -159,7 +300,7 @@ def records_from_pdml(stream, capture_id, group_id, domain=None, client_addresse
                 if padding <= 0:
                     raise CaptureError('Invalid appended datagram padding length')
                 packet_nodes = quics[:-1]
-            packets = [quic_packet(q) for q in packet_nodes]
+            packets = [quic_packet(q, include_connection_id_values) for q in packet_nodes]
             length = number(node, 'udp.length') - 8
             if length <= 0 or sum(p['length'] for p in packets) + padding != length:
                 raise CaptureError('QUIC packet lengths do not account for the UDP payload')
@@ -184,19 +325,20 @@ def records_from_pdml(stream, capture_id, group_id, domain=None, client_addresse
                 if domain is not None:
                     record['domain'] = domain
                 state = connections[cid] = {'client': client, 'server': server, 'record': record}
+                state['first_time'] = captured_at
             if src == state['client'] and dst == state['server']:
                 direction = 'c2s'
             elif src == state['server'] and dst == state['client']:
                 direction = 's2c'
             else:
                 raise CaptureError('Endpoint migration is not supported by this extractor')
-            # Keep ciphertext-derived frame measurements only for server Initials.
-            if direction == 'c2s':
-                for packet in packets:
-                    packet.pop('initial_frames', None)
             ds = state['record']['datagrams']
             if len(ds) < max_datagrams:
                 datagram = {'direction': direction, 'length': length, 'packets': packets}
+                if captured_at is not None:
+                    if state['first_time'] is None:
+                        state['first_time'] = captured_at
+                    datagram['time'] = captured_at - state['first_time']
                 if padding:
                     datagram['udp_padding_length'] = padding
                 ds.append(datagram)
@@ -235,11 +377,20 @@ def extract_capture(path, tshark, **kwargs):
             shutil.copyfile(path, staged)
             return extract_capture(staged, tshark, **kwargs)
     ports = kwargs.pop('ports', ())
+    packet_limit = kwargs.pop('packet_limit', None)
+    two_pass = kwargs.pop('two_pass', True)
     if not ports and kwargs.get('expected_flow'):
         # Receipt-backed sessions are QUIC; a client ephemeral port can otherwise
         # select an unrelated registered UDP dissector before QUIC detection.
         ports = [kwargs['expected_flow'][1][1]]
-    command = [tshark, '-n', '-2', '-r', str(path), '-Y', 'quic', '-T', 'pdml']
+    command = [tshark, '-n']
+    if two_pass:
+        command.append('-2')
+    if packet_limit is not None:
+        if type(packet_limit) is not int or packet_limit < 1:
+            raise ValueError('packet_limit must be a positive integer')
+        command.extend(['-c', str(packet_limit)])
+    command.extend(['-r', str(path), '-Y', 'quic', '-T', 'pdml'])
     for port in ports:
         command.extend(['-d', f'udp.port=={port},quic'])
     # A file for stderr prevents a full pipe from deadlocking a large capture.

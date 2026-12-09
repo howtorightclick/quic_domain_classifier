@@ -9,8 +9,9 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-from pcap_pipeline import (CaptureError, V1, V2, main, quic_packet,
-                           records_from_pdml, extract_capture, find_tshark)
+from pipelines.pcap_pipeline import (CaptureError, V1, V2, extract_capture,
+                                     find_tshark, main, quic_packet,
+                                     records_from_pdml)
 
 
 def field(name, value):
@@ -21,17 +22,18 @@ def frame(kind, extra=''):
     return '<field name="quic.frame">' + field('quic.frame_type', kind) + extra + '</field>'
 
 
-def quic(kind=0, length=1200, version=V1, frames='', connection=0, hello=False):
+def quic(kind=0, length=1200, version=V1, frames='', connection=0, hello=False, extras=''):
     body = field('quic.packet_length', length)
     if connection is not None:
         body += field('quic.connection.number', connection)
     body += field('quic.header_form', int(kind != 'short'))
     if kind != 'short':
-        body += field('quic.version', hex(version)) + field('quic.scil', 8)
+        body += (field('quic.version', hex(version)) + field('quic.scil', 8) +
+                 field('quic.dcil', 12) + field('quic.length', length))
         body += field('quic.long.packet_type_v2' if version == V2 else 'quic.long.packet_type', kind)
     if hello:
         body += field('tls.handshake.type', 1)
-    return '<proto name="quic">' + body + frames + '</proto>'
+    return '<proto name="quic">' + body + extras + frames + '</proto>'
 
 
 def packet(quics, size=1200, server=False, index=1, truncated=False, ipv6=False):
@@ -39,6 +41,7 @@ def packet(quics, size=1200, server=False, index=1, truncated=False, ipv6=False)
     src, dst = (remote, client) if server else (client, remote)
     prefix = 'ipv6' if ipv6 else 'ip'
     return ('<packet><proto name="frame">' + field('frame.number', index) +
+            field('frame.time_epoch', index / 100) +
             field('frame.len', size + 42) + field('frame.cap_len', size + (30 if truncated else 42)) +
             f'</proto><proto name="{prefix}">' + field(prefix + '.src', src) +
             field(prefix + '.dst', dst) + '</proto><proto name="udp">' +
@@ -56,7 +59,8 @@ class PipelineTest(unittest.TestCase):
     def test_receipt_flow_forces_quic_decode_unless_ports_overridden(self):
         flow = (('192.0.2.1', 41170), ('192.0.2.2', 443))
         for ports, expected in (([], 'udp.port==443,quic'), ([8443], 'udp.port==8443,quic')):
-            with self.subTest(ports=ports), patch('pcap_pipeline.subprocess.Popen') as popen:
+            with self.subTest(ports=ports), patch(
+                    'pipelines.pcap_pipeline.subprocess.Popen') as popen:
                 process = popen.return_value.__enter__.return_value
                 process.stdout = io.BytesIO(b'<pdml></pdml>')
                 process.wait.return_value = 0
@@ -83,32 +87,77 @@ class PipelineTest(unittest.TestCase):
             parse(packet(quic(length=827, hello=True) + padding.replace('373', '372')))
 
     def test_coalescing_frames_and_feature_compatibility(self):
-        frames = (frame(6, field('quic.crypto.length', 100)) +
-                  frame(0, field('quic.padding_length', 200)) + frame(3) + frame(1))
-        rows, report = parse(packet(quic(hello=True)), packet(
-            quic(length=400, frames=frames) + quic(2, 800, connection=None), server=True),
-            packet(quic('short', 900), size=900, server=True),
-            packet(quic('short', 80), size=80), domain='example.org')
+        frames = (frame(6, field('quic.crypto.length', 100) + field('quic.crypto.offset', 0)) +
+                  frame(0, field('quic.padding_length', 200)) +
+                  frame(3, field('quic.ack.ack_range_count', 2) +
+                        field('quic.ack.ack_delay', 3) +
+                        field('quic.ack.largest_acknowledged', 7) +
+                        field('quic.ack.first_ack_range', 2) +
+                        field('quic.ack.gap', 1) +
+                        field('quic.ack.ack_range', 4)) + frame(1))
+        client_frames = frame(6, field('quic.crypto.length', 50) +
+                              field('quic.crypto.offset', 0))
+        rows, report = parse(packet(quic(hello=True, frames=client_frames,
+                                                extras=field('quic.packet_number', 0))), packet(
+            quic(length=400, frames=frames,
+                 extras=field('quic.packet_number_length', 2) +
+                        field('quic.packet_number', 7) + field('quic.token_length', 0)) +
+            quic(2, 800, connection=None), server=True, index=2),
+            packet(quic('short', 900, extras=field('quic.spin_bit', 1)),
+                   size=900, server=True, index=3),
+            packet(quic('short', 80), size=80, index=4), domain='example.org')
         row = rows[0]
         self.assertEqual(report['connections_written'], 1)
         self.assertEqual(row['domain'], 'example.org')
         self.assertEqual([d['direction'] for d in row['datagrams']], ['c2s', 's2c', 's2c', 'c2s'])
-        self.assertEqual(row['datagrams'][1]['packets'][0]['initial_frames'][2], {'type': 'ACK'})
-        from features import extract
+        self.assertEqual(row['datagrams'][1]['packets'][0]['initial_frames'][2],
+                         {'type': 'ACK', 'ack_range_count': 2, 'ack_delay': 3,
+                          'largest_acknowledged': 7, 'first_ack_range': 2,
+                          'ack_range_gaps': [1], 'ack_range_lengths': [4]})
+        self.assertEqual(row['datagrams'][1]['packets'][0]['dcid_length'], 12)
+        self.assertEqual(row['datagrams'][1]['packets'][0]['encoded_length'], 400)
+        self.assertEqual(row['datagrams'][1]['packets'][0]['packet_number_length'], 3)
+        self.assertEqual(row['datagrams'][1]['packets'][0]['packet_number'], 7)
+        self.assertEqual(row['datagrams'][0]['packets'][0]['initial_frames'],
+                         [{'type': 'CRYPTO', 'length': 50, 'offset': 0}])
+        self.assertEqual(row['datagrams'][1]['packets'][0]['version'], V1)
+        self.assertAlmostEqual(row['datagrams'][1]['time'], .01)
+        from features import (BURST_FEATURE_NAMES, PACKET_FEATURE_NAMES,
+                              SESSION_FEATURE_NAMES, extract)
         features = extract(row)
-        self.assertEqual(features['packets'][1].shape, (2, 38))
-        self.assertEqual(features['bursts'].shape, (3, 18))
-        self.assertEqual(features['session'].shape, (36,))
+        self.assertEqual(features['packets'][1].shape, (2, len(PACKET_FEATURE_NAMES)))
+        self.assertEqual(features['bursts'].shape, (3, len(BURST_FEATURE_NAMES)))
+        self.assertEqual(features['session'].shape, (len(SESSION_FEATURE_NAMES),))
         self.assertAlmostEqual(features['packets'][1][0, 33], .5)
-        self.assertAlmostEqual(features['session'][-1], 900 / 980, places=6)
+        self.assertAlmostEqual(features['session'][SESSION_FEATURE_NAMES.index(
+            'server_1rtt_udp_byte_share')], 900 / 980, places=6)
+        self.assertEqual(features['session'][SESSION_FEATURE_NAMES.index(
+            'server_initial_ack_range_count_max')], 2)
+        self.assertEqual(features['session'][SESSION_FEATURE_NAMES.index(
+            'server_initial_ack_range_gap_max')], 1)
+        self.assertEqual(features['session'][SESSION_FEATURE_NAMES.index(
+            'server_initial_packet_number_first')], 7)
+        self.assertEqual(features['session'][SESSION_FEATURE_NAMES.index(
+            'server_initial_handshake_ordered_coalescing_count')], 1)
+        self.assertEqual(features['session'][SESSION_FEATURE_NAMES.index(
+            'client_initial_frame_1_crypto')], 1)
         serialized = json.dumps(row)
         for forbidden in ('192.0.2', 'tls.', 'quic.scid', 'quic.dcid'):
             self.assertNotIn(forbidden, serialized)
 
     def test_v2_types_and_negotiation(self):
         for kind, expected in enumerate(('Retry', 'Initial', '0-RTT', 'Handshake')):
-            self.assertEqual(quic_packet(ET.fromstring(quic(kind, version=V2)))['type'], expected)
-        self.assertEqual(quic_packet(ET.fromstring(quic(version=0)))['type'], 'VN')
+            parsed = quic_packet(ET.fromstring(quic(kind, version=V2)))
+            self.assertEqual(parsed['type'], expected)
+            self.assertEqual(parsed['version'], V2)
+        vn = quic_packet(ET.fromstring(quic(
+            version=0, extras=field('quic.supported_version', hex(V1)) +
+            field('quic.supported_version', hex(V2)))))
+        self.assertEqual(vn['type'], 'VN')
+        self.assertEqual(vn['supported_versions'], [V1, V2])
+        retry = quic_packet(ET.fromstring(quic(
+            0, version=V2, extras=field('quic.odcil', 12))))
+        self.assertEqual(retry['original_dcid_length'], 12)
         with self.assertRaisesRegex(CaptureError, 'Unsupported'):
             quic_packet(ET.fromstring(quic(version=123)))
 
@@ -126,6 +175,24 @@ class PipelineTest(unittest.TestCase):
     def test_ipv6_and_short_header(self):
         rows, _ = parse(packet(quic('short'), ipv6=True), client_addresses=['2001:db8::1'])
         self.assertEqual(rows[0]['datagrams'][0]['packets'][0]['type'], '1-RTT')
+
+    def test_fixed_bit_and_opt_in_connection_id_values(self):
+        extras = (field('quic.fixed_bit', 'False') +
+                  '<field name="quic.dcid" show="aa:bb" value="aabb"/>' +
+                  '<field name="quic.scid" show="cc:dd" value="ccdd"/>')
+        default_rows, _ = parse(packet(quic(hello=True, extras=extras)))
+        default_packet = default_rows[0]['datagrams'][0]['packets'][0]
+        self.assertEqual(default_packet['fixed_bit'], 0)
+        self.assertNotIn('_dcid', default_packet)
+        self.assertNotIn('_scid', default_packet)
+
+        opted_in, _ = parse(
+            packet(quic(hello=True, extras=extras)),
+            include_connection_id_values=True,
+        )
+        opted_in_packet = opted_in[0]['datagrams'][0]['packets'][0]
+        self.assertEqual(opted_in_packet['_dcid'], 'aabb')
+        self.assertEqual(opted_in_packet['_scid'], 'ccdd')
 
     def test_bad_lengths_truncation_and_missing_connection(self):
         for p in (packet(quic(hello=True), size=1300),
@@ -163,15 +230,15 @@ class PipelineTest(unittest.TestCase):
             capture.write_bytes(b'capture')
             output.write_text('existing', encoding='utf-8')
             with patch('sys.argv', ['pcap_pipeline.py', str(capture), '--output', str(output)]), \
-                    patch('pcap_pipeline.find_tshark', return_value='tshark'), \
-                    patch('pcap_pipeline.extract_capture', side_effect=CaptureError('bad capture')):
+                    patch('pipelines.pcap_pipeline.find_tshark', return_value='tshark'), \
+                    patch('pipelines.pcap_pipeline.extract_capture', side_effect=CaptureError('bad capture')):
                 with self.assertRaises(SystemExit):
                     main()
             self.assertEqual(output.read_text(encoding='utf-8'), 'existing')
             self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['a.pcap', 'out.jsonl'])
 
     def test_part_directory_cli(self):
-        from pcap_pipeline import capture_inputs
+        from pipelines.pcap_pipeline import capture_inputs
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             session = root / 'data/verified/buflo/example.org/attempt-1'
@@ -194,8 +261,8 @@ class PipelineTest(unittest.TestCase):
             output = root / 'out.jsonl'
             records, report = parse(packet(quic(hello=True)))
             with patch('sys.argv', ['pcap_pipeline.py', str(root), '--output', str(output)]), \
-                    patch('pcap_pipeline.find_tshark', return_value='tshark'), \
-                    patch('pcap_pipeline.extract_capture', return_value=(records, report)) as extract_mock, \
+                    patch('pipelines.pcap_pipeline.find_tshark', return_value='tshark'), \
+                    patch('pipelines.pcap_pipeline.extract_capture', return_value=(records, report)) as extract_mock, \
                     patch('sys.stdout', new_callable=io.StringIO):
                 main()
             self.assertEqual(extract_mock.call_args.kwargs['domain'], 'example.org')
@@ -214,7 +281,7 @@ class PipelineTest(unittest.TestCase):
 
     def test_session_flow_excludes_unrelated_traffic(self):
         # Obtain the fixture's ports rather than assume its client port.
-        from pcap_pipeline import endpoints
+        from pipelines.pcap_pipeline import endpoints
         flow = endpoints(ET.fromstring(packet(quic(hello=True))))
         unrelated = packet(quic(hello=True, connection=1)).replace('192.0.2.1', '192.0.2.3')
         rows, report = parse(packet(quic(hello=True)), unrelated,
@@ -224,13 +291,13 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(report['datagrams_outside_session_flow'], 1)
 
     def test_empty_part_rejected(self):
-        from pcap_pipeline import capture_inputs
+        from pipelines.pcap_pipeline import capture_inputs
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(CaptureError, 'No verified'):
                 capture_inputs([Path(directory)])
 
     def test_direct_layout_with_arbitrary_defenses(self):
-        from pcap_pipeline import capture_inputs
+        from pipelines.pcap_pipeline import capture_inputs
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for i in range(8):
@@ -254,8 +321,8 @@ class PipelineTest(unittest.TestCase):
             capture, output = Path(directory) / 'a.pcap', Path(directory) / 'out.jsonl'
             capture.write_bytes(b'capture')
             with patch('sys.argv', ['pcap_pipeline.py', str(capture), '--output', str(output)]), \
-                    patch('pcap_pipeline.find_tshark', return_value='tshark'), \
-                    patch('pcap_pipeline.extract_capture', return_value=(records, report)), \
+                    patch('pipelines.pcap_pipeline.find_tshark', return_value='tshark'), \
+                    patch('pipelines.pcap_pipeline.extract_capture', return_value=(records, report)), \
                     patch('sys.stdout', new_callable=io.StringIO):
                 main()
             self.assertEqual(json.loads(output.read_text(encoding='utf-8')), records[0])
