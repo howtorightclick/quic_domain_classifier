@@ -27,15 +27,15 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
-from features import SESSION_FEATURE_NAMES
-from final_classifier import (
+from pipelines.features import SESSION_FEATURE_NAMES
+from quic_classifier.final_classifier import (
     RAW_CORE_FEATURES,
     augmented_matrix,
     core_matrix,
     load_artifact,
     session_matrix,
 )
-from full_corpus_rerun import (
+from quic_classifier.training import (
     DEFENDED_MODES,
     _aligned_probability,
     _apply_core_gate,

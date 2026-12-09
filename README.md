@@ -9,7 +9,8 @@ treated as validation on an unseen defense or later capture cohort.
 
 | Path | Purpose |
 |---|---|
-| `final_classifier.py` | Standalone preprocessing, inference, and cache evaluation |
+| `quic_classifier/final_classifier.py` | Standalone preprocessing, inference, and cache evaluation |
+| `quic_classifier/training.py` | Optional fitting, splitting, hierarchy, and calibration utilities |
 | `results/target-constrained-session-branch/finalized-classifier.pkl.gz` | Consolidated schema-v2 model artifact |
 | `results/target-constrained-session-branch/final-results.json` | Final machine-readable result summary |
 | `results/target-constrained-session-branch/REPORT.md` | Human-readable evaluation report |
@@ -19,6 +20,14 @@ The artifact contains the robust RF+HGB hierarchy, its specialists and
 confidence gate, the full-session HGB branch, frozen imputation medians, and
 the observation-mask layout. Runtime classification does not depend on any
 historical experiment module.
+
+The inference-only release does not require the corpus-specific runner or the
+training utilities. The 120,000-capture extraction/refit workflow is retained
+separately as a reproducibility pipeline:
+
+```sh
+.venv/bin/python -m pipelines.full_corpus_rerun --help
+```
 
 ## Install and test
 
@@ -32,7 +41,7 @@ PCAP extraction additionally requires Wireshark/TShark 4.2 or newer.
 ## Evaluate the retained classifier
 
 ```sh
-.venv/bin/python final_classifier.py evaluate
+.venv/bin/python -m quic_classifier.final_classifier evaluate
 ```
 
 The default evaluation reads the retained long-header and session SQLite
@@ -42,7 +51,7 @@ combined defended cohort.
 ## Predict from feature rows
 
 ```python
-from final_classifier import FinalizedQuicClassifier
+from quic_classifier.final_classifier import FinalizedQuicClassifier
 
 classifier = FinalizedQuicClassifier.load()
 labels = classifier.predict(raw_core_rows, raw_session_rows)
@@ -55,7 +64,8 @@ recorded in the model artifact. Each row represents one QUIC connection.
 
 ## Retained extraction path
 
-The `pipelines/`, `features.py`, `crypto_structure_features.py`, and the small
+The `pipelines/` package (including `pipelines/features.py`),
+`crypto_structure_features.py`, and the small
 `quic_classifier` profile package are retained to parse PCAP/PCAPNG captures
 and derive feature records. Source corpora and generated extraction caches are
 not model code and remain outside the finalized runtime module.

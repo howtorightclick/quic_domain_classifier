@@ -10,7 +10,7 @@ import tempfile
 
 import numpy as np
 
-from features import FEATURE_SCHEMA_VERSION, extract_session
+from pipelines.features import FEATURE_SCHEMA_VERSION, extract_session
 from quic_classifier.constants import FULL_CORPUS_CACHE_VERSION
 from quic_classifier.profiles import (protocol_only_feature_entries,
                                       protocol_only_feature_indices,

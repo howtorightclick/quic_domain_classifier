@@ -8,7 +8,13 @@ import re
 import tempfile
 import time
 
-from features import BURST_FEATURE_NAMES, PACKET_FEATURE_NAMES, SESSION_FEATURE_NAMES, extract, validate
+from pipelines.features import (
+    BURST_FEATURE_NAMES,
+    PACKET_FEATURE_NAMES,
+    SESSION_FEATURE_NAMES,
+    extract,
+    validate,
+)
 from pipelines.pcap_pipeline import (capture_inputs, extract_capture,
                                      file_digest, find_tshark)
 

@@ -1,6 +1,6 @@
 import unittest
 
-from features import SESSION_FEATURE_NAMES
+from pipelines.features import SESSION_FEATURE_NAMES
 from quic_feature_profiles import (TEMPORAL_FRAGMENTS,
                                    protocol_only_feature_entries,
                                    protocol_only_feature_indices,

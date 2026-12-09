@@ -70,7 +70,7 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(command[-2:], ['-d', expected])
 
     def test_appended_udp_padding_preserves_packet_and_datagram_sizes(self):
-        from features import extract, validate
+        from pipelines.features import extract, validate
         padding = '<proto name="quic" size="373">' + field('quic.coalesced_padding_data', '') + '</proto>'
         rows, _ = parse(packet(quic(length=827, hello=True) + padding))
         datagram = rows[0]['datagrams'][0]
@@ -122,7 +122,7 @@ class PipelineTest(unittest.TestCase):
                          [{'type': 'CRYPTO', 'length': 50, 'offset': 0}])
         self.assertEqual(row['datagrams'][1]['packets'][0]['version'], V1)
         self.assertAlmostEqual(row['datagrams'][1]['time'], .01)
-        from features import (BURST_FEATURE_NAMES, PACKET_FEATURE_NAMES,
+        from pipelines.features import (BURST_FEATURE_NAMES, PACKET_FEATURE_NAMES,
                               SESSION_FEATURE_NAMES, extract)
         features = extract(row)
         self.assertEqual(features['packets'][1].shape, (2, len(PACKET_FEATURE_NAMES)))

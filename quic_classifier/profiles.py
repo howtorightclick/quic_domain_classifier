@@ -2,7 +2,7 @@
 from collections import defaultdict
 import csv
 
-from features import SESSION_FEATURE_NAMES
+from pipelines.features import SESSION_FEATURE_NAMES
 
 
 EXCLUDED_EXACT = {

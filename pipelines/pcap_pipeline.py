@@ -527,7 +527,7 @@ def main():
                 records, report = extract_capture(
                     capture, tshark, capture_id=digest, **options,
                     max_datagrams=args.max_datagrams, skip_invalid=args.skip_invalid, ports=args.port)
-                from features import validate
+                from pipelines.features import validate
                 for record in records:
                     validate(record)
                     output.write(json.dumps(record, allow_nan=False) + '\n')

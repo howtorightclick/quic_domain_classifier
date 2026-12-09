@@ -1,7 +1,8 @@
 # Finalized classifier
 
 The finalized target-constrained QUIC classifier is implemented in
-[`final_classifier.py`](final_classifier.py). It has no imports from the
+[`quic_classifier/final_classifier.py`](quic_classifier/final_classifier.py).
+It has no imports from the
 historical `experiments/` directory.
 
 The consolidated artifact is:
@@ -17,7 +18,7 @@ original candidate artifact.
 ## Python interface
 
 ```python
-from final_classifier import FinalizedQuicClassifier
+from quic_classifier.final_classifier import FinalizedQuicClassifier
 
 classifier = FinalizedQuicClassifier.load()
 labels = classifier.predict(raw_core_rows, raw_session_rows)
@@ -31,7 +32,7 @@ fields stored in the artifact. Both inputs contain one row per QUIC connection.
 ## Verification command
 
 ```bash
-.venv/bin/python final_classifier.py evaluate
+.venv/bin/python -m quic_classifier.final_classifier evaluate
 ```
 
 This reads the existing feature caches and reports the defended metrics using

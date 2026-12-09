@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from final_classifier import (
+from quic_classifier.final_classifier import (
     RAW_CORE_FEATURES,
     candidate_probability,
     confidence_margin,
