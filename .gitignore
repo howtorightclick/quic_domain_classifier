@@ -2,5 +2,7 @@
 __pycache__/
 *.pyc
 artifacts/
+outputs/
 part-*
 combined-parts-*
+results/
